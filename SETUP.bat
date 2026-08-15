@@ -1,0 +1,6 @@
+@echo off
+echo Installing dependencies...
+pip install -r requirements.txt
+echo Done. Press any key to start the program...
+pause >nul
+start "" /D .\src python win.py
