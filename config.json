@@ -1,0 +1,14 @@
+{
+  "logs_dir": "logs",
+  "ui": {
+    "window_width": 1280,
+    "window_height": 840,
+    "theme": "light",
+    "max_preview_rows": 100
+  },
+  "convert": {
+    "use_summary_sheet": true,
+    "freeze_header": true,
+    "auto_filter": true
+  }
+}
