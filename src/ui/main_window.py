@@ -33,6 +33,12 @@ from src.ui.worker import (
 )
 
 
+
+# 预览表颜色常量(缓存, 避免每次 data() 重建 QColor)
+ID_FOREGROUND = QColor("#6B8CAE")
+RX_FOREGROUND = QColor("#6B8F7A")
+TX_FOREGROUND = QColor("#B57F7F")
+
 class PreviewTableModel(QAbstractTableModel):
     """预览表格数据模型"""
 
@@ -40,6 +46,13 @@ class PreviewTableModel(QAbstractTableModel):
         super().__init__()
         self.headers = headers or []
         self.rows = rows or []
+
+    def set_data(self, headers=None, rows=None):
+        """就地更新数据, 避免反复 setModel 触发 PySide6 在 Windows 上的崩溃"""
+        self.beginResetModel()
+        self.headers = headers or []
+        self.rows = rows or []
+        self.endResetModel()
 
     def rowCount(self, parent=None):
         return len(self.rows)
@@ -60,11 +73,11 @@ class PreviewTableModel(QAbstractTableModel):
         if role == Qt.ForegroundRole:
             col = index.column()
             if col == 3:  # ID
-                return QColor("#6B8CAE")
+                return ID_FOREGROUND
             if col == 4:  # 方向
                 if self.rows[index.row()][col] == "Rx":
-                    return QColor("#6B8F7A")
-                return QColor("#B57F7F")
+                    return RX_FOREGROUND
+                return TX_FOREGROUND
         return None
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
@@ -109,6 +122,7 @@ class MainWindow(QMainWindow):
         self._convert_worker = None
         self._preview_thread = None
         self._preview_worker = None
+        self._preview_model = None
         self._files = []            # [(path, size)]
         self._file_status = {}      # path -> status str
         self._running = False
@@ -230,6 +244,15 @@ class MainWindow(QMainWindow):
         self.chk_filter = QCheckBox("开启自动筛选")
         self.chk_filter.setChecked(bool(CONVERT_CONFIG.get("auto_filter", True)))
         og2.addWidget(self.chk_filter)
+        self.lbl_id_split = QLabel("ID分表（可选）")
+        self.lbl_id_split.setStyleSheet("font-weight:600;")
+        og2.addWidget(self.lbl_id_split)
+        self.id_split_edit = QLineEdit("")
+        self.id_split_edit.setPlaceholderText("请输入要分表的ID值，按逗号分隔")
+        og2.addWidget(self.id_split_edit)
+        id_hint = QLabel("仅支持输入16进制值，最多16个，按英文逗号分隔；\n不输入则不进行ID分表")
+        id_hint.setStyleSheet("color:#8A919C;")
+        og2.addWidget(id_hint)
         workers_row = QHBoxLayout()
         workers_label = QLabel(f"并发线程数（建议 {self._optimal_workers}，可调 1-32）")
         workers_row.addWidget(workers_label)
@@ -293,9 +316,19 @@ class MainWindow(QMainWindow):
         bottom = QTabWidget()
         # 预览
         self.preview_view = QTableView()
-        self.preview_view.setModel(PreviewTableModel())
+        self._preview_model = PreviewTableModel()
+        self.preview_view.setModel(self._preview_model)
         self.preview_view.setAlternatingRowColors(True)
-        self.preview_view.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.preview_view.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.preview_view.horizontalHeader().setDefaultSectionSize(58)
+        # 预览区域空白处(视口/表头右侧)背景与表头一致, 避免窗口拉宽时出现突兀黑条
+        self.preview_view.setStyleSheet(
+            "QHeaderView { background-color: #E3E8EE; }"
+        )
+        self.preview_view.viewport().setAutoFillBackground(True)
+        self.preview_view.viewport().setStyleSheet("background-color: #E3E8EE;")
+        self.preview_view.verticalHeader().setDefaultSectionSize(28)
+        self.preview_view.setMinimumHeight(150)
         self.preview_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.preview_view.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.lbl_preview = QLabel("单击列表文件可预览解析结果")
@@ -313,6 +346,7 @@ class MainWindow(QMainWindow):
         self.log_view.setMaximumBlockCount(5000)
         bottom.addTab(self.log_view, "运行日志")
 
+        bottom.setMinimumHeight(170)
         outer.addWidget(bottom, stretch=2)
 
         # 状态栏
@@ -398,6 +432,8 @@ class MainWindow(QMainWindow):
                 logging.info(f"文件 {os.path.basename(p)} 已从列表移除")
         self._refresh_table()
         self._refresh_summary()
+        if not self._files:
+            self._reset_preview()
 
     def _clear_files(self):
         if self._running:
@@ -408,6 +444,8 @@ class MainWindow(QMainWindow):
         logging.info("已清空文件列表")
         self._refresh_table()
         self._refresh_summary()
+        if not self._files:
+            self._reset_preview()
 
     def _refresh_table(self):
         self.file_table.setRowCount(len(self._files))
@@ -485,11 +523,16 @@ class MainWindow(QMainWindow):
         self.btn_workers_up.setEnabled(self.workers_value < 32)
 
     def _current_options(self) -> ConvertOptions:
+        raw = self.id_split_edit.text().strip()
+        split_ids = []
+        if raw:
+            split_ids = pipeline.parse_id_split(raw)
         return ConvertOptions(
             use_summary=self.chk_summary.isChecked(),
             freeze_header=self.chk_freeze.isChecked(),
             auto_filter=self.chk_filter.isChecked(),
             max_workers=self.workers_value,
+            split_ids=split_ids,
         )
 
     def _start_convert(self):
@@ -511,6 +554,12 @@ class MainWindow(QMainWindow):
         else:
             out_dir = None
 
+        try:
+            options = self._current_options()
+        except ValueError as e:
+            QMessageBox.warning(self, "ID 分表", str(e))
+            return
+
         self._running = True
         self.btn_convert.setEnabled(False)
         self.btn_stop.setEnabled(True)
@@ -523,7 +572,7 @@ class MainWindow(QMainWindow):
         self.lbl_progress.setText("准备中...")
 
         paths = [p for p, _ in self._files]
-        self._convert_worker = ConvertWorker(paths, out_dir, self._current_options())
+        self._convert_worker = ConvertWorker(paths, out_dir, options)
         self._convert_worker.file_started.connect(self._on_file_started)
         self._convert_worker.file_finished.connect(self._on_file_finished)
         self._convert_worker.progress.connect(self._on_progress)
@@ -589,6 +638,13 @@ class MainWindow(QMainWindow):
             return
         self._preview_timer.start()
 
+    def _reset_preview(self):
+        """恢复到没有预览的初始界面"""
+        self._preview_model.set_data([], [])
+        self.preview_view.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.preview_view.horizontalHeader().setDefaultSectionSize(58)
+        self.lbl_preview.setText("单击列表文件可预览解析结果")
+
     def _preview_selected(self):
         if self._running:
             return
@@ -609,14 +665,36 @@ class MainWindow(QMainWindow):
         self._preview_thread = start_worker(self._preview_worker)
 
     def _on_preview_ready(self, headers, rows):
-        self.preview_view.setModel(PreviewTableModel(headers, rows))
-        self.preview_view.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self._preview_model.set_data(headers, rows)
+        hdr = self.preview_view.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.Interactive)
+        hdr.setDefaultSectionSize(58)
+        # 固定且较窄的列宽, 至少 8 个字节列能清晰显示; 缩放不重排行/列
+        for i, h in enumerate(headers):
+            if h.startswith("byte"):
+                w = 58
+            elif h == "时间(s)":
+                w = 95
+            elif h == "通道":
+                w = 48
+            elif h == "ID":
+                w = 70
+            elif h == "方向":
+                w = 48
+            elif h == "类型":
+                w = 42
+            elif h == "长度":
+                w = 46
+            else:
+                w = 60
+            self.preview_view.setColumnWidth(i, w)
+        self.preview_view.verticalHeader().setDefaultSectionSize(28)
         self.lbl_preview.setText(f"预览前 {len(rows)} 条帧")
 
     def _on_preview_failed(self, path, err):
         self.lbl_preview.setText(f"预览失败: {os.path.basename(path)}")
         self._append_log(f"预览失败 {os.path.basename(path)}: {err}", "error")
-        self.preview_view.setModel(PreviewTableModel())
+        self._preview_model.set_data([], [])
 
     # ---------------- 其他 ----------------
     def _show_help(self):
@@ -627,6 +705,9 @@ class MainWindow(QMainWindow):
             "3. 点击「一键转换」，完成后自动生成格式化 Excel\n"
             "4. 生成的 Excel 包含: 数据表(冻结表头/筛选) + 统计表(各 ID 帧数/周期)\n"
             "5. 单击列表文件可预览解析结果\n\n"
+            "【ID 分表】在右侧「格式选项」输入要分表的 ID（仅支持16进制，默认不带 0x 前缀），按英文逗号分隔（最多 16 个）。\n"
+            "转换时会按这些 ID 筛选并生成对应 Sheet（仅生成实际存在的 ID），并保留总表，全部放在同一个工作簿中。\n"
+            "支持范围 0x1 ~ 0x1FFFFFFF；如果不输入值，则不进行 ID 分表。\n\n"
             "仅支持: ZLG 导出的 .asc 日志, 标准帧 / 扩展帧 / CAN FD。",
         )
 

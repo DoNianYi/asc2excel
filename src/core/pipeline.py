@@ -18,7 +18,7 @@ from typing import Callable, Dict, List, Optional
 
 from src.core import asc_parser
 from src.core.asc_parser import ParseStats
-from src.core.fast_xlsx import FastXlsxWriter, SummarySheet
+from src.core.fast_xlsx import FastXlsxWriter, SummarySheet, FastXlsxBook
 
 # 转换选项(从 config.json 加载)
 @dataclass
@@ -27,6 +27,7 @@ class ConvertOptions:
     freeze_header: bool = True
     auto_filter: bool = True
     max_workers: int = 4
+    split_ids: List[str] = field(default_factory=list)
 
     @classmethod
     def from_config(cls, cfg: dict) -> "ConvertOptions":
@@ -37,6 +38,43 @@ class ConvertOptions:
             auto_filter=c.get("auto_filter", True),
             max_workers=int(c.get("max_workers", 4)),
         )
+
+
+MAX_SPLIT_IDS = 16                 # 最多支持 16 个 ID 分表
+ID_VALUE_MAX = 0x1FFFFFFF          # 0x1FFFFFFF = 536870911
+
+
+def parse_id_split(raw: str) -> List[str]:
+    """
+    解析用户输入的 ID 分表值序列。
+
+    支持 10 进制与 16 进制(带 0x 前缀), 自动规范为无 0x 前缀的大写 hex。
+    有效范围: 1 ~ 536870911(十进制) / 0x1 ~ 0x1FFFFFFF(十六进制)。
+    返回去重后的 ID 列表; 输入为空时返回空列表(表示不进行 ID 分表)。
+    """
+    if not raw or not raw.strip():
+        return []
+    ids: List[str] = []
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        orig_tok = tok
+        low_tok = tok.lower()
+        if low_tok.startswith("0x"):
+            tok = tok[2:]
+        if not tok or any(ch not in "0123456789abcdefABCDEF" for ch in tok):
+            raise ValueError(f"无效的 ID 值（仅支持16进制）: '{orig_tok}'")
+        val = int(tok, 16)
+        if not (1 <= val <= ID_VALUE_MAX):
+            raise ValueError(
+                f"ID 值 '{orig_tok}' 超出范围(0x1 ~ 0x1FFFFFFF)")
+        hex_str = f"{val:X}"
+        if hex_str not in ids:
+            ids.append(hex_str)
+    if len(ids) > MAX_SPLIT_IDS:
+        raise ValueError(f"ID 分表最多支持 {MAX_SPLIT_IDS} 个 ID")
+    return ids
 
 
 @dataclass
@@ -90,6 +128,19 @@ def _fmt(seconds: float) -> str:
     return f"{seconds:.6f}"
 
 
+def _norm_split_id(cid: str) -> str:
+    """规范分表 ID: 去 0x 前缀、转大写 hex、去除前导零, 供 Sheet 名与帧匹配"""
+    tok = cid.strip()
+    if tok.lower().startswith("0x"):
+        try:
+            tok = f"{int(tok, 16):X}"
+        except ValueError:
+            tok = tok.upper()
+    else:
+        tok = tok.upper()
+    return tok.lstrip("0") or "0"
+
+
 def convert_file(asc_path: str, out_path: str, options: ConvertOptions,
                  progress_cb: Optional[Callable[[int, int], None]] = None,
                  cancel_event: Optional[threading.Event] = None) -> FileResult:
@@ -126,16 +177,31 @@ def convert_file(asc_path: str, out_path: str, options: ConvertOptions,
         stats.skipped_lines = scan.skipped_lines
 
         # ---- 第 2 趟: 流式解析 + 直写 ----
-        writer = FastXlsxWriter(
-            out_path, headers, _col_styles(num_bytes), _widths(num_bytes),
-            freeze_header=options.freeze_header, banded=False,
-            auto_filter=options.auto_filter,
-        )
-        # 表头行
-        writer.append_row(headers, row_index=1,
-                          styles=[FastXlsxWriter.S_HEADER] * len(headers))
+        split_ids = [_norm_split_id(x) for x in options.split_ids]
+        split_ids = list(dict.fromkeys(split_ids))[:MAX_SPLIT_IDS]
+        if split_ids:
+            book = FastXlsxBook(
+                out_path, freeze_header=options.freeze_header,
+                auto_filter=options.auto_filter, banded=False,
+            )
+            # 总表(全部报文)始终保留, 并作为默认聚焦的活动表
+            total_sheet = book.add_sheet(
+                "CAN报文", headers, _col_styles(num_bytes), _widths(num_bytes))
+            total_sheet.append_row(headers, row_index=1,
+                                   styles=[FastXlsxWriter.S_HEADER] * len(headers))
+            id_sheets = {}          # 仅当文件中实际出现该 ID 时才创建分表
+            target_ids = set(split_ids)
+        else:
+            writer = FastXlsxWriter(
+                out_path, headers, _col_styles(num_bytes), _widths(num_bytes),
+                freeze_header=options.freeze_header, banded=False,
+                auto_filter=options.auto_filter,
+            )
+            # 表头行
+            writer.append_row(headers, row_index=1,
+                              styles=[FastXlsxWriter.S_HEADER] * len(headers))
 
-        n = 0
+        norm_cache: Dict[str, str] = {}
         with open(asc_path, "r", encoding="utf-8", errors="replace") as f:
             for done, line in enumerate(f, start=1):
                 if cancel_event is not None and cancel_event.is_set():
@@ -143,9 +209,27 @@ def convert_file(asc_path: str, out_path: str, options: ConvertOptions,
                 parsed = asc_parser.parse_frame_fast(line)
                 if parsed is not None:
                     t, ch, cid, dr, ft, dlc, data = parsed
-                    n += 1
-                    writer.append_frame_row(t, ch, cid, dr, ft, dlc, data, num_bytes)
                     stats.record_parsed(t, cid, dr, dlc)
+                    if split_ids:
+                        cells = total_sheet.build_frame_cells(
+                            t, ch, cid, dr, ft, dlc, data, num_bytes)
+                        total_sheet.append_prebuilt(cells)
+                        cid_key = norm_cache.get(cid)
+                        if cid_key is None:
+                            cid_key = cid.lstrip("0") or "0"
+                            norm_cache[cid] = cid_key
+                        if cid_key in target_ids:
+                            sh = id_sheets.get(cid_key)
+                            if sh is None:
+                                sh = book.add_sheet(
+                                    f"ID_{cid_key}", headers,
+                                    _col_styles(num_bytes), _widths(num_bytes))
+                                sh.append_row(headers, row_index=1,
+                                              styles=[FastXlsxWriter.S_HEADER] * len(headers))
+                                id_sheets[cid_key] = sh
+                            sh.append_prebuilt(cells)
+                    else:
+                        writer.append_frame_row(t, ch, cid, dr, ft, dlc, data, num_bytes)
                 if progress_cb and (done % 10000 == 0 or done == total_lines):
                     progress_cb(total_lines + done, total_units)
 
@@ -155,11 +239,16 @@ def convert_file(asc_path: str, out_path: str, options: ConvertOptions,
                 os.unlink(out_path)
             except OSError:
                 pass
+            if split_ids:
+                book._cleanup_tmp()
             return result
 
         # ---- 统计表 ----
         summary = build_summary(stats) if options.use_summary else None
-        writer.finish(summary)
+        if split_ids:
+            book.finish(summary)
+        else:
+            writer.finish(summary)
 
         result.ok = True
         result.frame_count = stats.frame_count

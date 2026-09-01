@@ -24,10 +24,13 @@
 
 ### 界面
 
-![asc2excel 界面](static/UI.png)
+![asc2excel 界面](static/UI2.png)
 
 - 简约低饱和工业风：浅灰 / 深灰 / 低饱和中性蓝
 - 文件列表支持拖拽文件/文件夹；单击文件实时预览前 100 条帧
+- **ID 分表**：在右侧「格式选项」输入要分表的 ID（仅支持 16 进制，默认不带 `0x`，逗号分隔，最多 16 个），
+  转换时会按这些 ID 生成对应 Sheet（仅生成实际存在的 ID），并保留总表，全部放在同一工作簿中
+- 统计表（勾选时）位于总表左侧，打开文件默认聚焦总表
 - 总进度 + 单文件进度；运行日志面板 + 文件日志（`logs/`）
 - 并发线程数启动时根据本机 CPU / 内存 / GPU 自动建议，可在 1-32 之间调整
 
@@ -46,7 +49,8 @@ RUN.bat
 ```bat
 pip install -r requirements.txt
 cd src
-python win.py
+python win.py       :: Qt 版
+python win_tk.py    :: tkinter 版(更轻量)
 ```
 
 ## 目录结构
@@ -55,7 +59,8 @@ python win.py
 asc2excel/
 ├── config.json          # 日志 / 界面 / 转换选项
 ├── src/
-│   ├── win.py           # 程序入口（PySide6）
+│   ├── win.py           # 程序入口（PySide6 / Qt 版）
+│   ├── win_tk.py        # 程序入口（tkinter 版）
 │   ├── core/
 │   │   ├── asc_parser.py     # CAN .asc 流式解析器
 │   │   ├── fast_xlsx.py      # 高性能 xlsx 直写器
@@ -63,7 +68,8 @@ asc2excel/
 │   │   ├── hardware.py       # 硬件检测与最优并发计算
 │   │   └── config.py         # 配置加载
 │   └── ui/
-│       ├── main_window.py    # 主窗口
+│       ├── main_window.py    # 主窗口（Qt 版）
+│       ├── tk_app.py         # 主窗口（tkinter 版）
 │       ├── worker.py         # 后台线程(转换/预览/日志桥接)
 │       └── theme.py          # 低饱和工业风 QSS
 ├── samples/             # 示例 .asc 报文
